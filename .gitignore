@@ -16,3 +16,4 @@ build/
 .vscode/
 *.idsig
 
+windows/Practice.exe

@@ -1,0 +1,6 @@
+* text=auto
+*.apk binary
+*.exe binary
+*.png binary
+*.ico binary
+SHA256SUMS text eol=lf
