@@ -62,19 +62,28 @@ partial class Practice {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
     static string Title(IntPtr h) { var b=new StringBuilder(512); GetWindowText(h,b,b.Capacity);return b.ToString(); }
-    static IntPtr FindChat() {
-        var found=new List<IntPtr>();
-        EnumWindows(delegate(IntPtr h,IntPtr unused) {
-            if(IsChat(Title(h))) {
-                int pid; GetWindowThreadProcessId(h,out pid);
-                try { using(var proc=Process.GetProcessById(pid))
-                    if(proc.ProcessName.Equals("Telegram",StringComparison.OrdinalIgnoreCase)) found.Add(h);
-                } catch(ArgumentException) {}
-            }
-            return true;
-        },IntPtr.Zero);
-        if(found.Count!=1) throw new Exception("Откройте один чат «"+Chat+"» в Telegram Desktop.");
-        return found[0];
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int n);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongW")] static extern int GetWindowLong(IntPtr h,int index);
+    static bool IsMainCandidate(string windowClass,int style) {
+        const int ToolWindow=0x80,NoActivate=0x08000000;
+        return (style & (ToolWindow|NoActivate))==0 &&
+            !windowClass.Contains("QWindowTool") && !windowClass.Contains("QWindowPopup");
+    }
+    // Уведомления и окна звонков не должны мешать поиску в списке чатов.
+    // Если совпадений несколько, не выбираем аккаунт наугад.
+    static IntPtr SelectWindow(IEnumerable<IntPtr> windows,Func<IntPtr,bool> selected,Func<IntPtr,bool> listed) {
+        var matches=windows.Where(selected).ToList();
+        if(matches.Count==0)matches=windows.Where(listed).ToList();
+        if(matches.Count>1)throw new Exception("Группа найдена в нескольких окнах Telegram. Оставьте одно нужное окно.");
+        return matches.SingleOrDefault();
+    }
+    static IntPtr LocateWindow() {
+        var wins=ChatWindows();
+        return SelectWindow(wins,h=>IsChat(Title(h)),h=>{
+            try {return Group(h)!=null;}
+            catch(ElementNotAvailableException){return false;}
+            catch(COMException){return false;}
+        });
     }
     class Poll {
         public string Question,Sender,Options,Status;
@@ -111,10 +120,11 @@ partial class Practice {
         return result;
     }
     static string Check() {
-        var wins=ChatWindows();
-        if(wins.Count==1 && !IsChat(Title(wins[0])) && Group(wins[0])!=null)
+        if(Chat=="")return "Сначала укажите группу и автора в настройках.";
+        var h=LocateWindow();
+        if(h==IntPtr.Zero)return "Группа не найдена. Откройте папку Telegram, где она есть в списке чатов.";
+        if(!IsChat(Title(h)))
             return "Группа найдена в списке чатов. Чтобы проверить опрос, откройте её и повторите проверку.";
-        var h=FindChat();
         var polls=Polls(h);
         var p=polls.LastOrDefault(x=>x.Sender==Author && x.Question.StartsWith(Topic));
         if(p==null) return "Окно найдено. В загруженной истории нет подходящих опросов.";
@@ -145,7 +155,11 @@ partial class Practice {
         int[] pids=Process.GetProcessesByName("Telegram").Select(p=>p.Id).ToArray();
         EnumWindows(delegate(IntPtr h,IntPtr unused) {
             int pid; GetWindowThreadProcessId(h,out pid);
-            if(pids.Contains(pid) && (IsWindowVisible(h)||IsIconic(h)) && Title(h).Length!=0) found.Add(h);
+            if(pids.Contains(pid) && (IsWindowVisible(h)||IsIconic(h)) && Title(h).Length!=0) {
+                var name=new StringBuilder(160);
+                GetClassName(h,name,name.Capacity);
+                if(IsMainCandidate(name.ToString(),GetWindowLong(h,-20)))found.Add(h);
+            }
             return true;
         },IntPtr.Zero);
         return found;
@@ -174,13 +188,24 @@ partial class Practice {
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point pos);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
-    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
-        public uint type;
+    [StructLayout(LayoutKind.Sequential)] struct MouseData {
         public int x,y;
         public uint data,flags,time;
         public IntPtr extra;
     }
-    [DllImport("user32.dll")] static extern uint SendInput(uint count,MouseInput[] events,int size);
+    // INPUT contains an aligned union. On Windows x64 the mouse payload starts
+    // at byte 8 and occupies 32 bytes. Keep it nested so the runtime pads it.
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+        public uint type;
+        public MouseData mouse;
+    }
+    [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint count,MouseInput[] events,int size);
+    static MouseInput[] ClickPair(){
+        return new[]{
+            new MouseInput{mouse=new MouseData{flags=2}},
+            new MouseInput{mouse=new MouseData{flags=4}}
+        };
+    }
     static bool Over(IntPtr h,Point pt) {
         return GetForegroundWindow()==h && GetAncestor(WindowFromPoint(pt),2)==h && IsChat(Title(h));
     }
@@ -194,29 +219,71 @@ partial class Practice {
         lastRaise=Now;
         using(var launcher=Process.Start(new ProcessStartInfo(path){UseShellExecute=false})) Thread.Sleep(1800);
     }
-    static void Activate(IntPtr h) {
+    static DateTime lastPrompt=DateTime.MinValue;
+    class FocusNotice:System.Windows.Forms.Form {
+        protected override bool ShowWithoutActivation {get{return true;}}
+    }
+    // Give the user a normal activation button when Windows keeps another app in front.
+    // The notice cannot cast a vote. The caller must re-read and validate the poll.
+    static void RequestFocus(IntPtr h,DateTime until) {
+        if(Now>=until || Now-lastPrompt<TimeSpan.FromSeconds(60))return;
+        lastPrompt=Now;
+        Log("Ожидание окна Telegram на переднем плане. Откройте его до "+until.ToString("HH:mm:ss")+" МСК.");
+        using(var form=new FocusNotice())
+        using(var timer=new System.Windows.Forms.Timer()) {
+            form.Text="Практика";
+            form.TopMost=true;
+            form.ShowInTaskbar=false;
+            form.FormBorderStyle=System.Windows.Forms.FormBorderStyle.FixedToolWindow;
+            form.StartPosition=System.Windows.Forms.FormStartPosition.Manual;
+            form.ClientSize=new Size(398,142);
+            form.BackColor=Color.White;
+            var area=System.Windows.Forms.Screen.FromHandle(h).WorkingArea;
+            form.Location=new Point(area.Right-form.Width-20,area.Bottom-form.Height-20);
+            var label=new System.Windows.Forms.Label{Left=16,Top=12,Width=368,Height=68,
+                Font=new Font("Segoe UI",10),Text="Windows не переключила окно. Откройте Telegram до "+
+                until.ToString("HH:mm:ss")+" МСК для автоответа «Приступил»."};
+            var button=new System.Windows.Forms.Button{Left=16,Top=86,Width=364,Height=40,
+                Font=new Font("Segoe UI",10),Text="Открыть Telegram",BackColor=Color.FromArgb(22,109,229),
+                ForeColor=Color.White,FlatStyle=System.Windows.Forms.FlatStyle.Flat};
+            form.Controls.Add(label);form.Controls.Add(button);
+            button.Click+=delegate {if(Now<until && IsChat(Title(h)))SetForegroundWindow(h);form.Close();};
+            timer.Interval=250;
+            timer.Tick+=delegate {if(GetForegroundWindow()==h || Now>=until ||
+                !IsChat(Title(h)) || Now-lastPrompt>=TimeSpan.FromSeconds(30))form.Close();};
+            timer.Start();
+            System.Windows.Forms.Application.Run(form);
+        }
+    }
+    static void Activate(IntPtr h,DateTime until) {
         if(IsIconic(h)) {ShowWindowAsync(h,9); Thread.Sleep(700);}
         if(GetForegroundWindow()!=h) {SetForegroundWindow(h); Thread.Sleep(600);}
+        if(GetForegroundWindow()!=h) {
+            try {AutomationElement.FromHandle(h).SetFocus();Thread.Sleep(400);}
+            catch(InvalidOperationException) {}
+            catch(System.Windows.Automation.ElementNotAvailableException) {}
+            catch(COMException) {}
+        }
         if(GetForegroundWindow()!=h) RaiseExisting();
+        if(GetForegroundWindow()!=h && IsChat(Title(h)))RequestFocus(h,until);
         if(GetForegroundWindow()!=h) throw new Exception("Ожидание окна Telegram на переднем плане.");
     }
     static IntPtr OpenGroup() {
-        var wins=ChatWindows();
-        if(wins.Count==0) { RaiseExisting(); wins=ChatWindows(); }
-        if(wins.Count==0) throw new Exception("Ожидание открытого Telegram Desktop.");
-        if(wins.Count!=1) return FindChat();
-        var h=wins[0];
+        var h=LocateWindow();
+        if(h==IntPtr.Zero) {
+            RaiseExisting();
+            h=LocateWindow();
+        }
+        if(h==IntPtr.Zero)throw new Exception("Группа «"+Chat+"» не найдена. Проверьте список чатов и активный аккаунт.");
+        if(IsIconic(h)) {ShowWindowAsync(h,9);Thread.Sleep(700);}
         if(!IsChat(Title(h))) {
             var group=Group(h);
-            if(group==null) throw new Exception("Ожидание группы «"+Chat+"» в списке чатов.");
-            Activate(h);
-            group=Group(h);
             if(group==null) throw new Exception("Список чатов изменился.");
             ((InvokePattern)group.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
-            Thread.Sleep(1200);
+            for(int i=0;i<30 && !IsChat(Title(h));i++)Thread.Sleep(100);
+            Thread.Sleep(500);
             if(!IsChat(Title(h))) throw new Exception("Ожидание открытия нужной группы.");
         }
-        if(IsIconic(h)) Activate(h);
         return h;
     }
     static Point Target(IntPtr h,Poll poll,DateTime day) {
@@ -297,7 +364,8 @@ partial class Practice {
         if(p==null) throw new Exception("Жду опрос за "+DateLabel(start)+".");
         if(p.Voted) {Log("Уже есть отметка. Повторного нажатия не будет.");return true;}
         if(!p.Ready(start)) {Log("Опрос закрыт или формат ответа изменился. Пропуск.");return true;}
-        Activate(h);
+        Activate(h,end);
+        if(!Allowed(Now,start,end) || !IsChat(Title(h)))return false;
         p=Current(h,start);
         if(p==null || !p.Ready(start)) return false;
         var pt=Target(h,p,start);
@@ -315,9 +383,12 @@ partial class Practice {
             if(!GetCursorPos(out here) || here!=pt || !Over(h,pt) || !Allowed(Now,start,end)) {
                 Log("Условия изменились перед нажатием. Проверьте опрос вручную.");return true;
             }
-            var clicks=new[]{new MouseInput{flags=2},new MouseInput{flags=4}};
-            if(SendInput(2,clicks,Marshal.SizeOf(typeof(MouseInput)))!=2) {
-                Log("Windows не подтвердила нажатие. Проверьте ответ вручную.");return true;
+            var clicks=ClickPair();
+            uint sent=SendInput(2,clicks,Marshal.SizeOf(typeof(MouseInput)));
+            if(sent!=2) {
+                int code=Marshal.GetLastWin32Error();
+                if(sent==1)SendInput(1,new[]{clicks[1]},Marshal.SizeOf(typeof(MouseInput)));
+                Log("Windows приняла "+sent+" из 2 событий мыши (код "+code+"). Проверьте ответ вручную.");return true;
             }
         } finally {
             Thread.Sleep(120);
@@ -345,9 +416,10 @@ partial class Practice {
                 if(File.Exists(Flag(start))) {Log("Попытка выполнена, результат не установлен. Проверьте вручную.");return;}
                 if(previous!=e.Message) {previous=e.Message;Log(previous);}
             }
-            WaitUntil(Now.AddSeconds(15)<end ? Now.AddSeconds(15) : end);
+            var retry=Now.AddSeconds(3);
+            WaitUntil(retry<end ? retry : end);
         }
-        Log("Минуты на ответ истекли. Голос не отправлен.");
+        Log("Время ответа истекло. Голос не отправлен.");
     }
     static void Run() {
         if(Chat=="" || Author==""){Log("Настройте группу и автора.");return;}
@@ -502,12 +574,23 @@ partial class Practice {
     static string Describe(State state, DateTime now) {
         if(Chat=="")return "Сначала укажите группу и автора в настройках";
         if(!state.Enabled) return "Включить проверки по будням";
+        string last=RecentLog(1);
+        bool today=last.StartsWith(now.ToString("yyyy-MM-dd"));
+        if(today && (last.Contains("Telegram показал галочку") || last.Contains("Уже есть отметка")))
+            return "Сегодня ответ «Приступил» подтверждён";
+        if(!state.Running && today && (last.Contains("Голос не отправлен") ||
+           last.Contains("Проверьте") || last.Contains("попытка уже была") || last.Contains("Пропуск.")))
+            return "Проверьте результат за сегодня в журнале";
         if(state.Running) {
-            string last=RecentLog(1);
-            if(last.StartsWith(now.ToString("yyyy-MM-dd"))) {
+            if(today) {
                 var m=Regex.Match(last,@"запланирован на (\d\d:\d\d:\d\d)");
-                if(m.Success) return "Опрос найден · Ответ в "+m.Groups[1].Value+" МСК";
-                if(last.Contains("Не удалось")) return "Чат недоступен · Подробности в журнале";
+                if(m.Success) return String.CompareOrdinal(now.ToString("HH:mm:ss"),m.Groups[1].Value)<0
+                    ? "Опрос найден · Ответ в "+m.Groups[1].Value+" МСК" : "Проверяю ответ в Telegram…";
+                if(last.Contains("переднем плане") || last.Contains("перекрыт") || last.Contains("за пределами"))
+                    return "Откройте Telegram и покажите опрос на экране";
+                if(last.Contains("Не удалось проверить чат") && now.Hour*60+now.Minute<To)
+                    return "Чат недоступен · Повтор в "+NextCheck(now).ToString("HH:mm")+" МСК";
+                if(last.Contains("Не удалось")) return "Ошибка проверки · Подробности в журнале";
                 if(last.Contains("пока не найден") && SearchTime(now) && now.Hour*60+now.Minute<To)
                     return "Следующая проверка в "+NextCheck(now).ToString("HH:mm")+" МСК";
             }

@@ -26,6 +26,14 @@ Get-FileHash ./android/build/Practice.apk -Algorithm SHA256
 
 ## Тесты расписания без подключения к Telegram
 
+Проверка окон Telegram, условий ответа и крайнего срока на Windows использует тестовые данные. Она не открывает чаты и не отправляет голос.
+
+```powershell
+./windows/build.ps1 -Test
+```
+
+Для проверки расписания Android выполните следующие команды.
+
 ```powershell
 New-Item -ItemType Directory -Force ./build/test | Out-Null
 javac -encoding UTF-8 -d ./build/test ./android/src/Plan.java ./tests/PlanTest.java
